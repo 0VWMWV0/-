@@ -1,0 +1,256 @@
+const int ENA = 13; const int IN1 = 12; const int IN2 = 14;
+const int IN3 = 27; const int IN4 = 26; const int ENB = 25;
+
+// 感測器腳位 (TRACK_OUT3 是 SVN 腳位 39)
+const int TRACK_OUT1 = 34; const int TRACK_OUT2 = 35;
+const int TRACK_OUT3 = 39; const int TRACK_OUT4 = 32;
+const int TRACK_OUT5 = 33;
+
+const int LED_RED = 18;   // 紅燈：自主導航中
+const int LED_GREEN = 19; // 綠燈：安全停車狀態
+const int LED_BLUE = 21;  // 藍燈：異常/尋線超過 1 秒
+
+const int PWM_FREQ = 20000;
+const int PWM_RES = 8;
+
+// 速度設定
+const int CRUISE_SPEED = 225;
+
+// 右輪爛馬達硬體補償 (讓直線與轉彎輸出對等)
+const int RIGHT_MOTOR_COMPENSATION = 15; 
+
+// 狀態與計時器變數
+unsigned long searchStartTime = 0;
+unsigned long lostLineTime = 0;
+const unsigned long SEARCH_TIMEOUT = 1500;
+
+int lastTurnDirection = 0; // -1 左, 0 直, 1 右
+bool isRunning = false;
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+
+  ledcAttach(ENA, PWM_FREQ, PWM_RES);
+  ledcAttach(ENB, PWM_FREQ, PWM_RES);
+
+  pinMode(TRACK_OUT1, INPUT); pinMode(TRACK_OUT2, INPUT);
+  pinMode(TRACK_OUT3, INPUT); pinMode(TRACK_OUT4, INPUT);
+  pinMode(TRACK_OUT5, INPUT);
+
+  // 設置 LED 為輸出模式
+  pinMode(LED_RED, OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+  pinMode(LED_BLUE, OUTPUT);
+
+  stopCar();
+}
+
+void loop() {
+  // 讀取感測器
+  int s1 = digitalRead(TRACK_OUT1);
+  int s2 = digitalRead(TRACK_OUT2);
+  int s3 = digitalRead(TRACK_OUT3);
+  int s4 = digitalRead(TRACK_OUT4);
+  int s5 = digitalRead(TRACK_OUT5);
+
+  uint8_t state = (s1 << 4) | (s2 << 3) | (s3 << 2) | (s4 << 1) | s5;
+
+  // =====================================
+  // 啟動鎖
+  // =====================================
+  if (!isRunning) {
+    // 綠燈亮起：安全停車/待機狀態
+    digitalWrite(LED_RED, LOW);
+    digitalWrite(LED_GREEN, HIGH);
+    digitalWrite(LED_BLUE, LOW);
+
+    if (s3 == LOW) {
+      isRunning = true;
+    } else {
+      stopCar();
+      return;
+    }
+  }
+
+
+  // 找不到線 
+
+  if (state == 0b11111) {
+    
+    if (lostLineTime == 0) {
+      lostLineTime = millis();
+    }
+
+    // 藍燈延遲 1 秒亮起邏輯
+    if (millis() - lostLineTime >= 1000) {
+      // 找不到線超過 1000 毫秒，亮藍燈警告
+      digitalWrite(LED_RED, LOW);
+      digitalWrite(LED_GREEN, LOW);
+      digitalWrite(LED_BLUE, HIGH);
+    } else {
+      // 1 秒內(含甩尾救車期間)，視為正常自主導航，維持紅燈
+      digitalWrite(LED_RED, HIGH);
+      digitalWrite(LED_GREEN, LOW);
+      digitalWrite(LED_BLUE, LOW);
+    }
+
+    // 階段 1：剛失去線，先往記憶方向「強力反轉原地甩尾」直接救回
+    if (millis() - lostLineTime < 400) {
+      if (lastTurnDirection < 0) {
+        sharpLeft(170, 240); // 90度或銳角過頭時，原地瘋狂左轉
+      } else if (lastTurnDirection > 0) {
+        sharpRight(240, 170); // 90度或銳角過頭時，原地瘋狂右轉
+      } else {
+        delay(3000);
+        stopCar();
+      }
+      return;
+    }
+
+    // 階段 2：持續弧形搜尋
+    if (searchStartTime == 0) {
+      searchStartTime = millis();
+    }
+
+    if (millis() - searchStartTime > SEARCH_TIMEOUT) {
+      delay(500);
+      stopCar();
+      isRunning = false;
+      searchStartTime = 0;
+      lostLineTime = 0;
+      return;
+    }
+
+    if (lastTurnDirection < 0) {
+      searchLeft();
+      return;
+    }
+    if (lastTurnDirection > 0) {
+      searchRight();
+      return;
+    }
+
+    stopCar();
+    isRunning = false;
+    return;
+  } 
+  else {
+    searchStartTime = 0;
+    lostLineTime = 0;
+
+    // 紅燈亮起：正常自主導航狀態 (有摸到線)
+    digitalWrite(LED_RED, HIGH);
+    digitalWrite(LED_GREEN, LOW);
+    digitalWrite(LED_BLUE, LOW);
+  }
+
+  // 狀態表循跡
+
+  switch (state) {
+    
+    //直行狀態】
+    case 0b00100: // 完美居中
+    case 0b01110: // 中間三顆都亮
+      lastTurnDirection = 0;
+      moveForward(CRUISE_SPEED, CRUISE_SPEED);
+      break;
+
+    //【微調左偏】 
+    case 0b01100:
+    case 0b01000:
+      lastTurnDirection = -1;
+      moveForward(CRUISE_SPEED -15, CRUISE_SPEED + 40); 
+      break;
+
+    // 【微調右偏】
+    case 0b00110:
+    case 0b00010:
+      lastTurnDirection = 1;
+      moveForward(CRUISE_SPEED + 10, CRUISE_SPEED - 30);
+      break;
+
+    //急左彎 / 90度左彎 / 銳角左彎
+    case 0b11000:
+    case 0b10000:
+    case 0b11100: 
+      lastTurnDirection = -1;
+      // 加大雙輪反轉甩尾力道，並加入延時(delay)
+      // 給予馬達足夠的時間進行原地旋轉
+      sharpLeft(170, 245); 
+      delay(60); // 強制甩尾 60 毫秒，硬把車頭拉過去
+      break;
+
+    //急右彎 / 90度右彎 / 銳角右彎
+    case 0b00011:
+    case 0b00001:
+    case 0b00111: 
+      lastTurnDirection = 1;
+      sharpRight(245, 170); 
+      delay(60); // 強制甩尾 60 毫秒，硬把車頭拉過去
+      break;
+
+    //直角或銳角頂點全黑
+    /*case 0b11111:
+      // 遇到全黑交疊處時，不要直走
+      // 順著剛才的轉彎記憶，繼續進行原地旋轉甩尾
+      if (lastTurnDirection < 0) {
+        sharpLeft(170, 245);
+      } else if (lastTurnDirection > 0) {
+        sharpRight(245, 170);
+      } else {
+        moveForward(150, 150);
+      }
+      break;*/
+
+    //其他未定義的過渡狀態
+    default:
+      moveForward(CRUISE_SPEED, CRUISE_SPEED);
+      break;
+  }
+}
+
+// 動作函式
+
+void moveForward(int speedL, int speedR) {
+  int finalSpeedR = speedR + RIGHT_MOTOR_COMPENSATION;
+  finalSpeedR = constrain(finalSpeedR, 0, 255);
+
+  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+  ledcWrite(ENA, speedL);  ledcWrite(ENB, finalSpeedR);
+}
+
+void searchLeft() {
+  moveForward(60, 180);
+}
+
+void searchRight() {
+  moveForward(180, 60);
+}
+
+void sharpLeft(int speedL, int speedR) {
+  int finalSpeedR = speedR + RIGHT_MOTOR_COMPENSATION;
+  finalSpeedR = constrain(finalSpeedR, 0, 255);
+
+  digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH); // 左輪反轉
+  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);  // 右輪正轉
+  ledcWrite(ENA, speedL);  ledcWrite(ENB, finalSpeedR);
+}
+
+void sharpRight(int speedL, int speedR) {
+  int finalSpeedR = speedR + RIGHT_MOTOR_COMPENSATION;
+  finalSpeedR = constrain(finalSpeedR, 0, 255);
+
+  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);  // 左輪正轉
+  digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH); // 右輪反轉
+  ledcWrite(ENA, speedL);  ledcWrite(ENB, finalSpeedR);
+}
+
+void stopCar() {
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+  ledcWrite(ENA, 0);      ledcWrite(ENB, 0);
+}
